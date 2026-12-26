@@ -137,6 +137,24 @@ void    v257_set_motor(V257DriveBoard *db, bool on);
  * column's encoder). */
 void    v257_set_wheel(V257DriveBoard *db, uint16_t pos);
 void    v257_receive_byte(V257DriveBoard *db, uint8_t byte);
+
+/* Passthrough to a real STR PCB (V257/V315) on a host serial port: the
+ * game's frames go out to the board, the board's answers come back paced
+ * as the model paces its own, and the motor line (POWER, the board's FREE
+ * input) is driven on the port's RTS or DTR line, through an optocoupler
+ * that pulls FREE to ground. The model stands aside while the port is open.
+ * Called every service tick with the user's settings; opens, reopens and
+ * closes the port as they change. Returns a message for the user when the
+ * port has just failed to open (or was lost), NULL otherwise. */
+enum {
+    V257_POWER_LINE_NONE = 0,
+    V257_POWER_LINE_RTS,
+    V257_POWER_LINE_DTR,
+};
+const char *v257_passthrough_config(V257DriveBoard *db, bool enable,
+                                    const char *port, int baud,
+                                    int power_line, bool power_invert);
+bool        v257_passthrough_active(void);
 bool    v257_has_response(V257DriveBoard *db);
 uint8_t v257_get_response(V257DriveBoard *db);
 

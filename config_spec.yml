@@ -880,6 +880,46 @@ chihiro:
     network_port:
       type: integer
       default: 8000
+  # A real steering board on a host serial port instead of the emulated one:
+  # Maximum Tune's Namco STR PCB (V257/V315). The game's frames go to the
+  # board and its answers back; the motor line (JVS output, the board's FREE
+  # input) is driven on the port's RTS or DTR line, through an optocoupler
+  # that pulls FREE to ground. The STR PCB's SW2-4 sets its speed: ON = 9600,
+  # OFF = 19200. SW2-3 (debug text) must be OFF. See
+  # hw/xbox/chihiro/chihiro-driveboard-v257.c.
+  drive_board:
+    passthrough:
+      type: bool
+      default: false
+    # "COM11" on Windows, "/dev/ttyUSB0" elsewhere
+    port:
+      type: string
+      default: ""
+    baud:
+      type: integer
+      default: 9600
+    power_line:
+      type: enum
+      values: [none, rts, dtr]
+      default: rts
+    # Asserted line = POWER off (for a circuit that pulls FREE low at rest)
+    power_invert:
+      type: bool
+      default: false
+  # The cabinet's real JVS I/O board (a Namco FCA, a Sega 837-xxxx...) on a
+  # USB-RS485 adapter instead of the emulated one: the QC firmware's JVS
+  # frames go to the board at 115200 baud and its answers come back. The
+  # game then reads the real controls and drives the real lamps and outputs
+  # (the STR board's POWER line included, on a Namco FCA). Only one program
+  # can have the port open: close BackForceFeeder or anything else using it.
+  jvs_board:
+    passthrough:
+      type: bool
+      default: false
+    # "COM10" on Windows, "/dev/ttyUSB0" elsewhere
+    port:
+      type: string
+      default: ""
   roms:
     bios_path:
       type: string

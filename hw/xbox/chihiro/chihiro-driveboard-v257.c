@@ -19,6 +19,7 @@
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
 #include "chihiro-driveboard-v257.h"
+#include "chihiro-hostserial.h"
 #include "chihiro-log.h"
 #include <string.h>
 #include <stdio.h>
@@ -105,8 +106,204 @@ static void v257_rest(V257DriveBoard *db)
     db->torque_ticks = 0;
 }
 
+/* ------------------------------------------------------------------------
+ * Passthrough to a real board
+ *
+ * The real board's messages arrive however the host's serial driver bunches
+ * them, often an 'H' and a status in one read. Maximum Tune drops a status
+ * that follows an 'H' in the same read, so each message is taken apart here
+ * and handed to the game through the model's own queue: one per tick, a
+ * status on an empty line and ahead of an 'H' still waiting, both copies of
+ * the status together.
+ * ------------------------------------------------------------------------ */
+static struct {
+    HostSerial *port;
+    char        name[64];
+    int         baud;
+    int         power_line;
+    bool        power_invert;
+    bool        failed;        /* the last open failed: retry slowly */
+    int         retry_ticks;
+    uint8_t     in[64];        /* bytes from the board, not yet a message */
+    int         in_len;
+    uint8_t     last_status[3];/* the copy of a status still to come */
+    bool        expect_copy;
+    unsigned    junk;          /* bytes that made no message */
+} pt;
+
+#define PT_RETRY_TICKS 125     /* 2 s of 16 ms ticks */
+
+bool v257_passthrough_active(void)
+{
+    return pt.port != NULL;
+}
+
+static void pt_apply_power(V257DriveBoard *db)
+{
+    bool level;
+
+    if (!pt.port)
+        return;
+    level = db->motor_on != pt.power_invert;
+    switch (pt.power_line) {
+    case V257_POWER_LINE_RTS:
+        hostserial_set_rts(pt.port, level);
+        break;
+    case V257_POWER_LINE_DTR:
+        hostserial_set_dtr(pt.port, level);
+        break;
+    default:
+        break;
+    }
+}
+
+static void pt_close(void)
+{
+    if (!pt.port)
+        return;
+    hostserial_close(pt.port);   /* drops RTS and DTR: POWER off */
+    pt.port = NULL;
+    CHIHIRO_LOGF(FFB, "V257 passthrough: %s closed\n", pt.name);
+}
+
+static void pt_reset_stream(V257DriveBoard *db)
+{
+    pt.in_len = 0;
+    pt.expect_copy = false;
+    db->cmd_pos = 0;
+    db->pending_head = db->pending_tail = 0;
+    db->resp_head = db->resp_tail = 0;
+}
+
+const char *v257_passthrough_config(V257DriveBoard *db, bool enable,
+                                    const char *port, int baud,
+                                    int power_line, bool power_invert)
+{
+    static char msg[160];
+    char err[120];
+
+    if (!port)
+        port = "";
+    if (baud <= 0)
+        baud = 9600;
+
+    if (!enable || !*port) {
+        pt_close();
+        pt.failed = false;
+        return NULL;
+    }
+
+    /* A changed port or speed reopens; a changed line just re-applies. */
+    if (pt.port && (strcmp(pt.name, port) != 0 || pt.baud != baud))
+        pt_close();
+    if (pt.power_line != power_line || pt.power_invert != power_invert) {
+        if (pt.port) {
+            /* Release the line the old setting used before taking the new. */
+            hostserial_set_rts(pt.port, false);
+            hostserial_set_dtr(pt.port, false);
+        }
+        pt.power_line = power_line;
+        pt.power_invert = power_invert;
+        pt_apply_power(db);
+    }
+    if (pt.port)
+        return NULL;
+
+    if (pt.failed && strcmp(pt.name, port) == 0 && pt.baud == baud &&
+        --pt.retry_ticks > 0)
+        return NULL;
+
+    snprintf(pt.name, sizeof(pt.name), "%s", port);
+    pt.baud = baud;
+    pt.port = hostserial_open(port, baud, err, sizeof(err));
+    if (!pt.port) {
+        bool first = !pt.failed;
+        pt.failed = true;
+        pt.retry_ticks = PT_RETRY_TICKS;
+        if (!first)
+            return NULL;
+        CHIHIRO_ERRF("V257 passthrough: %s\n", err);
+        snprintf(msg, sizeof(msg), "Steering board passthrough: %s", err);
+        return msg;
+    }
+    pt.failed = false;
+    pt_reset_stream(db);
+    pt_apply_power(db);
+    CHIHIRO_ERRF("V257 passthrough: real steering board on %s, %d baud, "
+                 "POWER on %s%s\n", port, baud,
+                 power_line == V257_POWER_LINE_RTS ? "RTS" :
+                 power_line == V257_POWER_LINE_DTR ? "DTR" : "nothing",
+                 power_invert ? " (inverted)" : "");
+    return NULL;
+}
+
+/* Take the board's bytes apart into messages and queue them. */
+static void pt_pump(V257DriveBoard *db)
+{
+    uint8_t buf[64];
+    int n, i = 0;
+
+    n = hostserial_read(pt.port, buf, sizeof(buf));
+    if (n < 0) {
+        CHIHIRO_ERRF("V257 passthrough: %s stopped answering; closed\n",
+                     pt.name);
+        pt_close();
+        pt.failed = true;
+        pt.retry_ticks = PT_RETRY_TICKS;
+        return;
+    }
+    if (n > 0) {
+        CHIHIRO_LOG_HEX(FFB, buf, n, "V257 passthrough: board ->");
+        if (n > (int)sizeof(pt.in) - pt.in_len)
+            n = (int)sizeof(pt.in) - pt.in_len;   /* can't happen at 9600 */
+        memcpy(pt.in + pt.in_len, buf, n);
+        pt.in_len += n;
+    }
+
+    while (pt.in_len - i >= V257_MSG_LEN) {
+        uint8_t a = pt.in[i], b = pt.in[i + 1], c = pt.in[i + 2];
+
+        if (a == 'H' && b <= 0x03) {   /* a position is 0-0x3FF */
+            v257_queue(db, a, b, c, false);
+            pt.expect_copy = false;
+            i += 3;
+        } else if ((a == 'C' || a == 'E') && b >= '0' && b <= '9' &&
+                   c >= '0' && c <= '9') {
+            if (pt.expect_copy && pt.last_status[0] == a &&
+                pt.last_status[1] == b && pt.last_status[2] == c) {
+                /* The board's second copy: the queue sends both already. */
+                pt.expect_copy = false;
+            } else {
+                CHIHIRO_LOGF(FFB, "V257 passthrough: board says %c%c%c\n",
+                             a, b, c);
+                v257_queue(db, a, b, c, true);
+                pt.last_status[0] = a;
+                pt.last_status[1] = b;
+                pt.last_status[2] = c;
+                pt.expect_copy = true;
+            }
+            i += 3;
+        } else {
+            /* Not a message start (debug text with SW2-3 ON, a glitch):
+             * slide one byte. */
+            pt.junk++;
+            i++;
+        }
+    }
+    if (i) {
+        memmove(pt.in, pt.in + i, pt.in_len - i);
+        pt.in_len -= i;
+    }
+    v257_emit(db);
+}
+
 void v257_tick(V257DriveBoard *db)
 {
+    if (pt.port) {
+        pt_pump(db);
+        return;
+    }
+
     switch (db->state) {
     case V257_BOOTING:
         /* Serial off until the boot is over: it waits for the line. */
@@ -171,6 +368,11 @@ void v257_init(V257DriveBoard *db)
     memset(db, 0, sizeof(*db));
     db->state = V257_BOOTING;
     db->position = 0x1FF;
+    /* A machine reset drops the cabinet's relay: the real board too. */
+    if (pt.port) {
+        pt_reset_stream(db);
+        pt_apply_power(db);
+    }
 }
 
 /* The cabinet's motor line, as the JVS general-purpose output drives it. The
@@ -182,6 +384,7 @@ void v257_set_motor(V257DriveBoard *db, bool on)
     db->motor_known = true;
     db->motor_on = on;
     CHIHIRO_LOGF(FFB, "V257 drive board: motor %s\n", on ? "on" : "off");
+    pt_apply_power(db);
 }
 
 void v257_set_wheel(V257DriveBoard *db, uint16_t pos)
@@ -194,6 +397,18 @@ void v257_receive_byte(V257DriveBoard *db, uint8_t byte)
     uint16_t raw;
     int16_t delta;
     int fa, fb, tq;
+
+    /* The real board gets the game's bytes as they come. */
+    if (pt.port) {
+        if (hostserial_write(pt.port, &byte, 1) < 0) {
+            CHIHIRO_ERRF("V257 passthrough: write to %s failed; closed\n",
+                         pt.name);
+            pt_close();
+            pt.failed = true;
+            pt.retry_ticks = PT_RETRY_TICKS;
+        }
+        return;
+    }
 
     /* Until its boot is over the board's serial port is off (0x000021). */
     if (db->state < V257_OFF)
@@ -262,7 +477,7 @@ void v257_receive_byte(V257DriveBoard *db, uint8_t byte)
 bool v257_drive(V257DriveBoard *db, int *target, int *spring, int *damping,
                 int *torque)
 {
-    bool powered = db->state == V257_POWERED;
+    bool powered = db->state == V257_POWERED && !pt.port;
 
     *target = db->position;
     *spring = powered ? db->force_a : 0;

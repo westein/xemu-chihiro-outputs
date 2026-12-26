@@ -28,6 +28,7 @@
 #include "qemu/timer.h"
 #include "chihiro-an2131.h"
 #include "chihiro-jvs.h"
+#include "chihiro-jvs-passthrough.h"
 #include "chihiro-driveboard-sega838.h"
 #include "chihiro-driveboard-v257.h"
 #include "chihiro-cardreader-crp1231.h"
@@ -588,6 +589,13 @@ static void an2131_sfr_write(Cpu8051State *cpu, uint8_t addr, uint8_t val)
                 int rlen = chihiro_jvs_process(chihiro_jvs_global,
                                                s->jvs_tx_buf, s->jvs_tx_expected,
                                                raw_resp, sizeof(raw_resp));
+                /* A real I/O board on a host port answers instead: the
+                 * emulated one above only followed along (sense line,
+                 * outputs). Its answer comes back through an2131_run. */
+                if (jvs_pt_active()) {
+                    jvs_pt_send(s->jvs_tx_buf, s->jvs_tx_expected);
+                    rlen = 0;
+                }
                 if (rlen > 0) {
                     /* RS-485 escape: bytes after SYNC that are 0xE0 or 0xD0 */
                     int epos = 0;
@@ -1549,6 +1557,23 @@ int an2131_run(AN2131State *s, int max_cycles)
     /* A turn is only trusted if it ran whole within this call. */
     s->idle.hash = 0;
     while (total < max_cycles) {
+        /* The QC waits on the real I/O board's answer with its 8051 held,
+         * as if the answer came at once; the tick that runs it next time
+         * looks again. */
+        if (s->is_qc) {
+            uint8_t answer[sizeof(s->jvs_rx_buf)];
+            int alen;
+            if (jvs_pt_waiting(answer, sizeof(answer), &alen)) {
+                break;
+            }
+            if (alen > 0) {
+                memcpy(s->jvs_rx_buf, answer, alen);
+                s->jvs_rx_len = alen;
+                s->jvs_rx_pos = 0;
+                s->jvs_response_ready = true;
+                s->jvs_response_set_cycles = s->total_cycles;
+            }
+        }
         /* Both are no-ops unless something is queued, so the guards are
          * exact rather than heuristic. */
         if (s->jvs_response_ready || s->jvs_rx_pending) {
