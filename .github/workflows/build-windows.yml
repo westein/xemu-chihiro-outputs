@@ -89,7 +89,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        arch: [x86_64, arm64]
+        arch: [x86_64]
         configuration: [debug, release]
     steps:
     - name: Download artifacts
