@@ -34,7 +34,9 @@ jobs:
         name: src
     - name: Install zstd
       if: ${{ matrix.arch == 'arm64' }}
-      run: apt-get install zstd
+      run: |
+        apt-get update
+        apt-get install -y zstd
     - name: Extract source package
       run: tar -xf xemu-${{ inputs.pkg_version }}.tar.zst --strip-components=2
     - name: Initialize compiler cache
