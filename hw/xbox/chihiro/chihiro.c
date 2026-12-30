@@ -36,6 +36,7 @@
 #include "chihiro-asic.h"
 #include "system/blockdev.h"
 #include "system/system.h"
+#include "system/runstate.h"
 #include "block/blkmemory.h"
 #include "block/block-global-state.h"
 #include "block/block_int-global-state.h"
@@ -1470,6 +1471,16 @@ static void chihiro_diag_timer_cb(void *opaque)
                               g_config.chihiro.jvs_board.port);
             if (jvs_err)
                 xemu_queue_error_message(jvs_err);
+
+            /* View Change + Mode Change held 3 s on the real cabinet quits
+             * xemu, so a frontend can take over without a keyboard. */
+            static bool exit_requested;
+            if (g_config.chihiro.jvs_board.exit_combo && !exit_requested &&
+                jvs_pt_exit_combo_held(3000)) {
+                exit_requested = true;
+                CHIHIRO_ERRF("JVS passthrough: View + Mode held: quitting\n");
+                qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+            }
         }
 
         /* The V257 keeps its own cadence: this tick is its clock. A real

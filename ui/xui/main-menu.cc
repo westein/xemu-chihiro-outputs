@@ -1829,6 +1829,10 @@ void MainMenuChihiroView::Draw()
                          jvs_port_buf, sizeof(jvs_port_buf),
                          "The USB-RS485 adapter wired to the I/O board's JVS "
                          "connector (115200 baud)");
+        Toggle("Quit with View + Mode",
+               &g_config.chihiro.jvs_board.exit_combo,
+               "Holding the cabinet's View Change and Mode Change buttons "
+               "together for 3 seconds quits xemu");
         ImGui::TextDisabled("%s", jvs_pt_active()
                                       ? "I/O board port open"
                                       : "I/O board port closed");

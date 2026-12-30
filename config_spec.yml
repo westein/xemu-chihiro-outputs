@@ -920,6 +920,11 @@ chihiro:
     port:
       type: string
       default: ""
+    # Holding the cabinet's View Change and Mode Change buttons together for
+    # 3 seconds quits xemu (for frontends driven by the cabinet's controls)
+    exit_combo:
+      type: bool
+      default: true
   roms:
     bios_path:
       type: string

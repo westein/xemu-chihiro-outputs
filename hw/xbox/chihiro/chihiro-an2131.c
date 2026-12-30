@@ -593,8 +593,17 @@ static void an2131_sfr_write(Cpu8051State *cpu, uint8_t addr, uint8_t val)
                  * emulated one above only followed along (sense line,
                  * outputs). Its answer comes back through an2131_run. */
                 if (jvs_pt_active()) {
-                    jvs_pt_send(s->jvs_tx_buf, s->jvs_tx_expected);
+                    uint8_t cached[sizeof(s->jvs_rx_buf)];
+                    int clen = jvs_pt_send(s->jvs_tx_buf, s->jvs_tx_expected,
+                                           cached, sizeof(cached));
                     rlen = 0;
+                    if (clen > 0) {
+                        memcpy(s->jvs_rx_buf, cached, clen);
+                        s->jvs_rx_len = clen;
+                        s->jvs_rx_pos = 0;
+                        s->jvs_response_ready = true;
+                        s->jvs_response_set_cycles = s->total_cycles;
+                    }
                 }
                 if (rlen > 0) {
                     /* RS-485 escape: bytes after SYNC that are 0xE0 or 0xD0 */

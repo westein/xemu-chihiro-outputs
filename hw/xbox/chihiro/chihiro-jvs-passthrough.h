@@ -44,14 +44,22 @@ const char *jvs_pt_config(bool enable, const char *port);
 bool jvs_pt_active(void);
 
 /* A whole unescaped frame from the firmware (SYNC, node, count, data, sum).
- * Sends it, escaped, and starts waiting when the frame wants an answer. */
-void jvs_pt_send(const uint8_t *frame, int len);
+ * Sends it, escaped, and starts waiting when the frame wants an answer.
+ * For a switch poll answered before, returns the board's last answer to it
+ * (escaped, as on the wire) for the firmware to have at once; the new answer
+ * then only refreshes that copy. Returns 0 when the firmware must wait. */
+int jvs_pt_send(const uint8_t *frame, int len, uint8_t *answer, int answer_max);
 
 /* Whether an answer is still awaited. Polls the port: when the board's
  * whole answer is in, it is copied out (escaped, as on the wire) and the
  * wait ends; it also ends after a timeout, with nothing copied (the
  * firmware then sees a board that didn't answer). */
 bool jvs_pt_waiting(uint8_t *answer, int answer_max, int *answer_len);
+
+/* Whether the cabinet's View Change and Mode Change buttons have both been
+ * held for `hold_ms` (read from the board's answers to the game's switch
+ * polls). Lets the player quit the emulator from the cabinet. */
+bool jvs_pt_exit_combo_held(int hold_ms);
 
 #ifdef __cplusplus
 }
