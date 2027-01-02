@@ -51,6 +51,9 @@
 extern "C" {
 extern bool chihiro_freeplay_setting;
 bool chihiro_gundam_card_repair(const char *card_path, char *why, size_t why_len);
+#include "hw/xbox/chihiro/chihiro-driveboard-v257.h"
+#include "hw/xbox/chihiro/chihiro-jvs-passthrough.h"
+#include "hw/xbox/chihiro/chihiro-hostserial.h"
 }
 
 #define DEFAULT_XMU_SIZE 8388608
@@ -835,6 +838,42 @@ bool MainMenuChihiroView::ConsumeRebindEvent(SDL_Event *event)
 bool MainMenuChihiroView::IsInputRebinding()
 {
     return m_rebinding != nullptr;
+}
+
+// A serial port setting: pick one of the ports this machine has now, or type
+// any name (COM40, /dev/serial/by-id/...). The list refreshes each time it
+// opens. `buf` is the caller's own, kept between frames.
+static void SerialPortPicker(const char *label, const char **setting,
+                             char *buf, size_t buf_size, const char *tip)
+{
+    static char ports[32][64];
+    static int num_ports;
+
+    ImGui::PushID(label);
+    const char *current = (*setting && **setting) ? *setting : "(none)";
+    if (ImGui::BeginCombo(label, current)) {
+        if (ImGui::IsWindowAppearing())
+            num_ports = hostserial_list(ports, 32);
+        if (ImGui::Selectable("(none)", !(*setting && **setting)))
+            xemu_settings_set_string(setting, "");
+        for (int i = 0; i < num_ports; i++) {
+            bool selected = *setting && strcmp(*setting, ports[i]) == 0;
+            if (ImGui::Selectable(ports[i], selected))
+                xemu_settings_set_string(setting, ports[i]);
+        }
+        if (num_ports == 0)
+            ImGui::TextDisabled("No serial ports found");
+        ImGui::EndCombo();
+    }
+    if (tip)
+        ImGui::SetItemTooltip("%s", tip);
+
+    // Typed entry, for a port the list doesn't show.
+    if (!ImGui::IsAnyItemActive())
+        snprintf(buf, buf_size, "%s", *setting ? *setting : "");
+    if (ImGui::InputText("Or type a port name", buf, buf_size))
+        xemu_settings_set_string(setting, buf);
+    ImGui::PopID();
 }
 
 void MainMenuChihiroView::Hide()
@@ -1711,6 +1750,72 @@ void MainMenuChihiroView::Draw()
                    &g_config.chihiro.settings.ffb_invert,
                    "Enable if the wheel pulls away from center instead of toward it");
         }
+
+        // A real Namco STR PCB on a host serial port (Maximum Tune).
+        SectionTitle("Real Steering Board (Maximum Tune)");
+        Toggle("Use real STR board",
+               &g_config.chihiro.drive_board.passthrough,
+               "Send the game's steering frames to a Namco STR PCB on a "
+               "serial port instead of the emulated board");
+        ImGui::BeginDisabled(!g_config.chihiro.drive_board.passthrough);
+        {
+            static char port_buf[64];
+            SerialPortPicker("Serial Port", &g_config.chihiro.drive_board.port,
+                             port_buf, sizeof(port_buf),
+                             "The RS-232 port wired to the STR board");
+
+            static const int baud_vals[] = { 9600, 19200, 38400 };
+            int baud_idx = 0;
+            for (int i = 0; i < 3; i++)
+                if (baud_vals[i] == g_config.chihiro.drive_board.baud)
+                    baud_idx = i;
+            if (ChevronCombo("Baud Rate", &baud_idx, "9600\0" "19200\0" "38400\0",
+                             "STR PCB SW2-4: ON = 9600, OFF = 19200"))
+                g_config.chihiro.drive_board.baud = baud_vals[baud_idx];
+
+            ChevronCombo("POWER Line",
+                         (int *)&g_config.chihiro.drive_board.power_line,
+                         "None\0RTS\0DTR\0",
+                         "The port line that drives the board's FREE input "
+                         "through an optocoupler");
+            Toggle("Invert POWER Line",
+                   &g_config.chihiro.drive_board.power_invert,
+                   "Line asserted = motor off");
+            ImGui::TextDisabled("%s", v257_passthrough_active()
+                                          ? "Board port open"
+                                          : "Board port closed (opens when "
+                                            "Maximum Tune runs)");
+        }
+        ImGui::EndDisabled();
+    }
+
+    // The cabinet's own JVS I/O board on a USB-RS485 adapter.
+    if (ImGui::CollapsingHeader("Real I/O Board (JVS)")) {
+        Toggle("Use real JVS I/O board",
+               &g_config.chihiro.jvs_board.passthrough,
+               "Send the game's JVS traffic to the cabinet's own I/O board "
+               "(Namco FCA, Sega 837-xxxx) on a USB-RS485 adapter, instead "
+               "of the emulated board. The game reads the real controls and "
+               "drives the real lamps and outputs.");
+        ImGui::BeginDisabled(!g_config.chihiro.jvs_board.passthrough);
+        static char jvs_port_buf[64];
+        SerialPortPicker("RS-485 Port", &g_config.chihiro.jvs_board.port,
+                         jvs_port_buf, sizeof(jvs_port_buf),
+                         "The USB-RS485 adapter wired to the I/O board's JVS "
+                         "connector (115200 baud)");
+        Toggle("Quit with View + Mode",
+               &g_config.chihiro.jvs_board.exit_combo,
+               "Holding the cabinet's View Change and Mode Change buttons "
+               "together for 3 seconds quits xemu");
+        ImGui::TextDisabled("%s", jvs_pt_active()
+                                      ? "I/O board port open"
+                                      : "I/O board port closed");
+        ImGui::TextWrapped("Close BackForceFeeder (or anything else using "
+                           "this port) first: only one program can have it "
+                           "open. With a Namco FCA, the game drives the "
+                           "steering board's POWER itself: set the steering "
+                           "board's POWER Line to None.");
+        ImGui::EndDisabled();
     }
 
     if (ImGui::CollapsingHeader("Experimental Settings")) {

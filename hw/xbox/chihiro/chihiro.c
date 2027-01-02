@@ -36,6 +36,7 @@
 #include "chihiro-asic.h"
 #include "system/blockdev.h"
 #include "system/system.h"
+#include "system/runstate.h"
 #include "block/blkmemory.h"
 #include "block/block-global-state.h"
 #include "block/block_int-global-state.h"
@@ -50,6 +51,7 @@
 #include "chihiro-cardreader-hw210.h"
 #include "chihiro-cardreader-crp1231.h"
 #include "chihiro-driveboard-v257.h"
+#include "chihiro-jvs-passthrough.h"
 #include "chihiro-netboard.h"
 #include "ui/xemu-notifications.h"
 #include "hw/xbox/nv2a/nv2a.h"
@@ -1467,10 +1469,42 @@ static void chihiro_diag_timer_cb(void *opaque)
             chihiro_cabinet_card_reader() == CHIHIRO_CARD_HW210;
         chihiro_crp1231_enabled = cards_on &&
             chihiro_cabinet_card_reader() == CHIHIRO_CARD_CRP1231;
-        /* The V257 keeps its own cadence: this tick is its clock. */
-        if (chihiro_v257_global &&
-            chihiro_cabinet_drive_board() == CHIHIRO_DRIVE_V257)
-            v257_tick(chihiro_v257_global);
+        /* A real JVS I/O board on a host port, when the user says so. */
+        {
+            const char *jvs_err =
+                jvs_pt_config(g_config.chihiro.jvs_board.passthrough,
+                              g_config.chihiro.jvs_board.port);
+            if (jvs_err)
+                xemu_queue_error_message(jvs_err);
+
+            /* View Change + Mode Change held 3 s on the real cabinet quits
+             * xemu, so a frontend can take over without a keyboard. */
+            static bool exit_requested;
+            if (g_config.chihiro.jvs_board.exit_combo && !exit_requested &&
+                jvs_pt_exit_combo_held(3000)) {
+                exit_requested = true;
+                CHIHIRO_ERRF("JVS passthrough: View + Mode held: quitting\n");
+                qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+            }
+        }
+
+        /* The V257 keeps its own cadence: this tick is its clock. A real
+         * board on a host serial port takes its place when the user says so
+         * (re-read every tick, so the setting acts live). */
+        if (chihiro_v257_global) {
+            bool v257 = chihiro_cabinet_drive_board() == CHIHIRO_DRIVE_V257;
+            const char *pt_err = v257_passthrough_config(
+                chihiro_v257_global,
+                v257 && g_config.chihiro.drive_board.passthrough,
+                g_config.chihiro.drive_board.port,
+                g_config.chihiro.drive_board.baud,
+                (int)g_config.chihiro.drive_board.power_line,
+                g_config.chihiro.drive_board.power_invert);
+            if (pt_err)
+                xemu_queue_error_message(pt_err);
+            if (v257)
+                v257_tick(chihiro_v257_global);
+        }
         if (chihiro_hw210_enabled)
             chihiro_card_reader_tick();
         chihiro_backup_tick();
