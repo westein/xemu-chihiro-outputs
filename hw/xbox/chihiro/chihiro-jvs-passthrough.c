@@ -49,18 +49,25 @@ static struct {
     int         req_len;
     int64_t     combo_since;   /* when View + Mode were first seen held; 0 = not */
 
-    /* Switch polls are answered at once from the board's last answer to the
-     * same request, while the real answer comes in behind it (to the cache).
-     * Holding the QC for every poll made each one ~6 ms late, and games such
-     * as Maximum Tune then report Error 11 under load. */
+    /* Switch polls are answered at once from the board's latest readings,
+     * while the real answer comes in behind it and refreshes them. Holding
+     * the QC for every poll made each one ~6 ms late, and Maximum Tune then
+     * reported Error 11 under load.
+     *
+     * The readings are kept per set of input commands, ignoring output
+     * commands (lamps and the like), so polls that differ only in their
+     * outputs share one copy: Maximum Tune sends "20 21 22 23 + 32" most
+     * of the time and the same without 32 now and then, and separate copies
+     * made the rare one ~300 ms stale, so coins, buttons and gears seemed
+     * to go back and forth (extra credits, double presses, slow shifts). */
     bool        background;    /* the answer in flight only refreshes the cache */
     int64_t     last_poll_us;
     struct {
-        uint8_t req[64];
-        int     req_len;
-        uint8_t wire[300];
-        int     wire_len;
-    } cache[8];
+        uint8_t key[64];       /* the input commands with their arguments */
+        int     key_len;
+        uint8_t data[256];     /* status, then each input command's report + data */
+        int     data_len;
+    } cache[4];
     int         cache_next;
 } jp;
 
@@ -74,37 +81,167 @@ static int64_t now_us(void)
     return qemu_clock_get_us(QEMU_CLOCK_REALTIME);
 }
 
-/* A switch poll (the first command reads the switches): answered from the
- * cache when the same request has been answered before. */
-static bool jp_cacheable(const uint8_t *frame, int len)
+static int jp_cmd_sizes(const uint8_t *req, int left, int *args);
+
+#define JP_NCACHE ((int)(sizeof(jp.cache) / sizeof(jp.cache[0])))
+
+/* The input commands of an addressed request that starts with a switch read,
+ * with their arguments, as the cache key. False if it has a command whose
+ * size isn't known, or no input command at all. Commands whose answer is
+ * only the report byte (outputs, coin changes) are left out. */
+static bool jp_key(const uint8_t *frame, int len, uint8_t *key, int *key_len)
 {
-    return len >= 5 && len <= 64 && frame[1] != 0xFF && frame[3] == 0x20;
+    int q = 3, end = len - 1, k = 0;
+
+    if (len < 5 || len > 64 || frame[1] == 0xFF || frame[3] != 0x20)
+        return false;
+    while (q < end) {
+        int args, size = jp_cmd_sizes(frame + q, end - q, &args);
+        if (size < 0 || q + 1 + args > end)
+            return false;
+        if (size > 0) {
+            memcpy(key + k, frame + q, 1 + args);
+            k += 1 + args;
+        }
+        q += 1 + args;
+    }
+    *key_len = k;
+    return k > 0;
 }
 
-static int jp_cache_find(const uint8_t *frame, int len)
+static int jp_cache_find(const uint8_t *key, int key_len)
 {
-    for (int i = 0; i < (int)(sizeof(jp.cache) / sizeof(jp.cache[0])); i++) {
-        if (jp.cache[i].req_len == len && jp.cache[i].wire_len > 0 &&
-            memcmp(jp.cache[i].req, frame, len) == 0)
+    for (int i = 0; i < JP_NCACHE; i++) {
+        if (jp.cache[i].key_len == key_len && jp.cache[i].data_len > 0 &&
+            memcmp(jp.cache[i].key, key, key_len) == 0)
             return i;
     }
     return -1;
 }
 
+/* True if the frame (SYNC, node, count, commands, sum) has this command. */
+static bool jp_frame_has(const uint8_t *frame, int len, uint8_t cmd)
+{
+    int q = 3, end = len - 1;
+    while (q < end) {
+        int args;
+        if (frame[q] == cmd)
+            return true;
+        if (jp_cmd_sizes(frame + q, end - q, &args) < 0)
+            return true;                 /* can't tell: assume it might */
+        q += 1 + args;
+    }
+    return false;
+}
+
+static int jp_unescape(const uint8_t *wire, int wire_len, uint8_t *out, int max)
+{
+    int n = 0;
+    bool esc = false;
+    for (int i = 1; i < wire_len && n < max; i++) {
+        if (wire[i] == 0xD0 && !esc) {
+            esc = true;
+            continue;
+        }
+        out[n++] = esc ? (uint8_t)(wire[i] + 1) : wire[i];
+        esc = false;
+    }
+    return n;
+}
+
+/* Keeps the readings from the board's answer to the request just sent. */
 static void jp_cache_store(void)
 {
-    if (!jp_cacheable(jp.req, jp.req_len) || jp.wire_len <= 0 ||
-        jp.wire_len > (int)sizeof(jp.cache[0].wire))
+    uint8_t key[64], ans[300], data[256];
+    int key_len, n, d = 0;
+
+    if (!jp_key(jp.req, jp.req_len, key, &key_len))
         return;
-    int i = jp_cache_find(jp.req, jp.req_len);
+    int i = jp_cache_find(key, key_len);
+    n = jp_unescape(jp.wire, jp.wire_len, ans, sizeof(ans));
+    /* ans: node, count, status, reports and data, sum */
+    if (n < 5 || ans[2] != 0x01)
+        goto drop;
+    data[d++] = ans[2];
+    int r = 3, q = 3, end = jp.req_len - 1;
+    while (q < end) {
+        int args, size = jp_cmd_sizes(jp.req + q, end - q, &args);
+        if (size < 0 || r + size >= n - 1 || ans[r] != 0x01)
+            goto drop;
+        if (size > 0) {
+            if (d + 1 + size > (int)sizeof(data))
+                goto drop;
+            memcpy(data + d, ans + r, 1 + size);
+            d += 1 + size;
+        }
+        r += 1 + size;
+        q += 1 + args;
+    }
     if (i < 0) {
         i = jp.cache_next;
-        jp.cache_next = (jp.cache_next + 1) % (int)(sizeof(jp.cache) / sizeof(jp.cache[0]));
-        memcpy(jp.cache[i].req, jp.req, jp.req_len);
-        jp.cache[i].req_len = jp.req_len;
+        jp.cache_next = (jp.cache_next + 1) % JP_NCACHE;
+        memcpy(jp.cache[i].key, key, key_len);
+        jp.cache[i].key_len = key_len;
     }
-    memcpy(jp.cache[i].wire, jp.wire, jp.wire_len);
-    jp.cache[i].wire_len = jp.wire_len;
+    memcpy(jp.cache[i].data, data, d);
+    jp.cache[i].data_len = d;
+    return;
+drop:
+    if (i >= 0)
+        jp.cache[i].data_len = 0;      /* odd answer: the next poll waits */
+}
+
+/* Builds the answer to this request from the cached readings, escaped as on
+ * the wire; 0 if there are none. */
+static int jp_cache_answer(const uint8_t *frame, int len, uint8_t *wire, int max)
+{
+    uint8_t key[64], ans[300];
+    int key_len, n = 0;
+
+    if (!jp_key(frame, len, key, &key_len))
+        return 0;
+    int i = jp_cache_find(key, key_len);
+    if (i < 0)
+        return 0;
+
+    const uint8_t *data = jp.cache[i].data;
+    int d = 1;
+    ans[n++] = 0x00;                   /* to the host */
+    ans[n++] = 0;                      /* count, below */
+    ans[n++] = data[0];                /* status */
+    int q = 3, end = len - 1;
+    while (q < end) {
+        int args, size = jp_cmd_sizes(frame + q, end - q, &args);
+        if (size > 0) {
+            memcpy(ans + n, data + d, 1 + size);
+            n += 1 + size;
+            d += 1 + size;
+        } else {
+            ans[n++] = 0x01;           /* report: done */
+        }
+        q += 1 + args;
+        if (n > (int)sizeof(ans) - 64)
+            return 0;
+    }
+    ans[1] = (uint8_t)(n - 2 + 1);     /* status .. last data, plus the sum */
+    uint8_t sum = 0;
+    for (int k = 0; k < n; k++)
+        sum += ans[k];
+    ans[n++] = sum;
+
+    int w = 0;
+    wire[w++] = 0xE0;
+    for (int k = 0; k < n; k++) {
+        if (w + 2 > max)
+            return 0;
+        if (ans[k] == 0xE0 || ans[k] == 0xD0) {
+            wire[w++] = 0xD0;
+            wire[w++] = ans[k] - 1;
+        } else {
+            wire[w++] = ans[k];
+        }
+    }
+    return w;
 }
 
 static void jp_cache_clear(void)
@@ -214,6 +351,9 @@ int jvs_pt_send(const uint8_t *frame, int len, uint8_t *answer, int answer_max)
     bool answered = frame[1] != 0xFF || frame[3] == 0xF1;
     if (frame[1] == 0xFF && frame[3] == 0xF0)
         jp_cache_clear();               /* a bus reset: start afresh */
+    else if (frame[1] != 0xFF &&
+             (jp_frame_has(frame, len, 0x30) || jp_frame_has(frame, len, 0x31)))
+        jp_cache_clear();               /* coins changed: no stale counts */
 
     /* Drop anything stale (a late answer, our own echo) before sending. */
     {
@@ -238,11 +378,11 @@ int jvs_pt_send(const uint8_t *frame, int len, uint8_t *answer, int answer_max)
     jp.esc = false;
     jp.last_poll_us = 0;
 
-    int c = jp_cacheable(frame, len) ? jp_cache_find(frame, len) : -1;
-    if (c >= 0 && jp.cache[c].wire_len <= answer_max) {
+    int c = jp_cache_answer(frame, len, answer, answer_max);
+    if (c > 0) {
         jp.background = true;
-        memcpy(answer, jp.cache[c].wire, jp.cache[c].wire_len);
-        return jp.cache[c].wire_len;
+        CHIHIRO_LOG_HEX(JVS, answer, c, "JVS passthrough: to game (cache):");
+        return c;
     }
     jp.background = false;
     return 0;
